@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Bookmark, Check, Copy, FolderOpen, ListChecks, Pencil, Star, Trash2 } from 'lucide-react'
+import { Bookmark, Check, Copy, FolderOpen, Film, ListChecks, Pencil, Star, Trash2 } from 'lucide-react'
 import PageHead from '../components/PageHead'
 import { api } from '../lib/api'
 import { useStore } from '../lib/store'
@@ -24,7 +24,7 @@ async function turn<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /** Asks for the picture only once the card is on screen. */
-function Picture({ clip }: { clip: Clip }) {
+export function Picture({ clip }: { clip: Clip }) {
   const box = useRef<HTMLDivElement>(null)
   const [url, setUrl] = useState<string | null>(null)
   const [loaded, setLoaded] = useState(false)
@@ -168,6 +168,11 @@ export default function Library() {
       {picked && (
         <div className="glass pop flex shrink-0 items-center gap-2 rounded-xl px-3 py-2">
           <span className="flex-1">{picked.size} selected</span>
+          <button className="btn btn-primary" disabled={picked.size < 2 || picked.size > 30} title="Join 2 to 30 clips into one video" onClick={() => {
+            // In the order they happened.
+            useStore.getState().set({ montage: (clips ?? []).filter((c) => picked.has(c.path)).reverse() })
+            setPicked(null)
+          }}><Film className="size-3.5" /> Make montage</button>
           <button className="btn" disabled={!picked.size} onClick={() => each((p) => api.setStarred(p, true))}><Star className="size-3.5" /> Star</button>
           <button className={`btn ${sure ? '!text-rose-400' : ''}`} disabled={!picked.size} onClick={() => (sure ? each(api.deleteClip) : setSure(true))}><Trash2 className="size-3.5" /> {sure ? `Move ${picked.size} to Recycle Bin?` : 'Delete'}</button>
           <button className="btn" onClick={() => setPicked(null)}>Cancel</button>

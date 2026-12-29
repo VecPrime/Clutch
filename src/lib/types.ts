@@ -36,6 +36,12 @@ export interface Settings {
   chime: boolean
   popup: boolean
   copyDiscord: boolean
+  autoCs2: boolean
+  autoDota: boolean
+  autoLeague: boolean
+  autoSave: boolean
+  pad: 'off' | 'viewY' | 'viewRb' | 'sticks'
+  recap: boolean
   setupDone: boolean
 }
 
@@ -51,7 +57,9 @@ export interface Status {
 
 export type Caps = Partial<Record<Encoder, Codec[]>>
 export interface Boot { settings: Settings; status: Status; caps: Caps | null; version: string; autostart: boolean; hotkeyProblems: string[] }
-export interface Clip { path: string; name: string; game: string; bytes: number; modified: number; ours: boolean; meta: { starred: boolean; markers: number[]; duration: number } }
+export interface Clip { path: string; name: string; game: string; bytes: number; modified: number; ours: boolean; meta: { starred: boolean; markers: number[]; duration: number; auto?: boolean } }
+export interface Recap { game: string; paths: string[] }
+export interface Cut { path: string; start: number; end: number }
 export interface Opened { info: { duration: number; width: number; height: number; video: string; tracks: string[] }; audio: string[] }
 export interface Area { x: number; y: number; w: number; h: number }
 export interface ExportJob { path: string; kind: 'trim' | 'discord' | 'vertical' | 'thumbnail'; start: number; end: number; volumes: number[]; limitMb: number; layout: Layout; facecam: Area }

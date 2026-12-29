@@ -3,6 +3,7 @@ pub mod bench;
 pub mod names;
 pub mod audio;
 pub mod clock;
+pub mod events;
 pub mod export;
 pub mod ffargs;
 pub mod library;

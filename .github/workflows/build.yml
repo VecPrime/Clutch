@@ -69,9 +69,24 @@ jobs:
           if (-not (Test-Path "$dir\presentmon.exe")) { throw 'presentmon.exe is missing' }
           $filter = & "$dir\ffmpeg.exe" -hide_banner -h filter=gfxcapture | Out-String
           if ($filter -notmatch 'hmonitor') { throw 'The installed ffmpeg cannot capture the screen' }
+          # A pretend Steam with CS2 in it, to exercise the game link from registry to listener.
+          $steam = Join-Path $env:RUNNER_TEMP 'steam'
+          $cfg = Join-Path $steam 'steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg'
+          New-Item -ItemType Directory -Force $cfg | Out-Null
+          New-Item -Force 'HKCU:\Software\Valve\Steam' | Out-Null
+          Set-ItemProperty 'HKCU:\Software\Valve\Steam' SteamPath $steam
+          $data = Join-Path $env:LOCALAPPDATA 'com.vecprime.clutch'
+          New-Item -ItemType Directory -Force $data | Out-Null
+          '{"autoCs2":true,"setupDone":true}' | Set-Content "$data\settings.json" -Encoding ascii
           $app = Start-Process "$dir\clutch.exe" -PassThru
           Start-Sleep 25
           if ($app.HasExited) { throw 'Clutch closed by itself' }
+          $written = Get-Content (Join-Path $cfg 'gamestate_integration_clutch.cfg') -Raw
+          if ($written -notmatch '127\.0\.0\.1:47632') { throw 'The CS2 integration file is wrong' }
+          $token = Get-Content "$data\game-token" -Raw
+          $post = @{ auth = @{ token = $token }; provider = @{ appid = 730; steamid = '1' } } | ConvertTo-Json
+          $answer = Invoke-WebRequest 'http://127.0.0.1:47632/' -Method Post -Body $post -UseBasicParsing -TimeoutSec 5
+          if ($answer.StatusCode -ne 200) { throw 'The game listener did not answer' }
           Stop-Process -Id $app.Id -Force
 
       - uses: actions/upload-artifact@v7

@@ -6,6 +6,8 @@ import { useRipple } from './lib/appearance'
 import { useStore } from './lib/store'
 import type { Caps, Status } from './lib/types'
 import Backdrop from './components/Backdrop'
+import Montage from './components/Montage'
+import Recap from './components/Recap'
 import SetupCheck from './components/SetupCheck'
 import Sidebar from './components/Sidebar'
 import Splash from './components/Splash'
@@ -50,12 +52,20 @@ export default function App() {
       api.on<string>('toast', toast),
       api.on('clips-changed', () => void refreshClips()),
     ]
+    const recap = async () => {
+      const found = await api.takeRecap()
+      if (!found) return
+      await refreshClips()
+      set({ recap: found })
+    }
+    listeners.push(api.on('recap', () => void recap().catch(toast)))
     // Listen first, then ask, so nothing that changes in between is missed.
     void Promise.all(listeners)
       .then(api.boot)
       .then((boot) => {
         set({ boot, settings: boot.settings, status: boot.status, caps: boot.caps ?? useStore.getState().caps })
-        return refreshClips()
+        // A recap may be why this window was opened.
+        return refreshClips().then(recap)
       })
       .catch(toast)
     return () => listeners.forEach((l) => void l.then((stop) => stop()).catch(() => {}))
@@ -74,6 +84,8 @@ export default function App() {
           <StatusBar />
         </main>
       </div>
+      <Recap />
+      <Montage />
       <SetupCheck />
       <div className="pointer-events-none fixed bottom-20 right-4 z-50 flex flex-col items-end gap-2" role="status">
         {toasts.map((t) => <div key={t.id} className="glass solid toast max-w-sm rounded-xl px-4 py-2">{t.text}</div>)}

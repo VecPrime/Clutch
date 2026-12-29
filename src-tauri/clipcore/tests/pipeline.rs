@@ -105,6 +105,17 @@ fn run(codec: Codec, disk: bool) {
             let v = export::probe(&ffprobe(), &out).unwrap();
             assert_eq!((v.width, v.height, v.tracks.len()), (1080, 1920, 1));
         }
+        for (name, layout, size) in [("wide", None, (1920, 1080)), ("tall", Some(Layout::Blur), (1080, 1920)), ("cut", Some(Layout::Crop), (1080, 1920))] {
+            let out = dir.join(format!("{name}.mp4"));
+            let part = |input: &std::path::Path, start, end, tracks| export::Part { input: input.to_path_buf(), start, end, tracks };
+            let parts = [part(&joined, 0.0, 1.5, 2), part(&trimmed, 0.5, 2.0, 2), part(&joined, 2.0, 3.0, 0)];
+            export::montage(&ffmpeg(), &parts, layout, &dir.join("montage"), &out).unwrap();
+            decodes(&out);
+            let v = export::probe(&ffprobe(), &out).unwrap();
+            assert_eq!((v.width, v.height, v.tracks.len()), (size.0, size.1, 1));
+            assert!((v.duration - 4.0).abs() < 0.2, "{}", v.duration);
+        }
+        assert_eq!(export::loudness(&ffmpeg(), &joined, 2).len(), 2);
         let thumb = export::thumbnail(&ffmpeg(), &joined, 2.0, &dir.join("t.png")).unwrap();
         assert!(std::fs::metadata(&thumb).unwrap().len() < 2 << 20);
         export::preview(&ffmpeg(), &joined, &dir.join("p.jpg"), 1.0).unwrap();

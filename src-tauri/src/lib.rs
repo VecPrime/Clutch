@@ -1,6 +1,7 @@
 mod bench;
 mod commands;
 mod daemon;
+mod games;
 mod hotkeys;
 mod platform;
 
@@ -14,7 +15,7 @@ use tauri::{AppHandle, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 use daemon::{Daemon, Msg};
 
 /// Builds the window afresh, or brings it forward. The WebView only exists while it is open.
-fn show(app: &AppHandle) {
+pub(crate) fn show(app: &AppHandle) {
     let app = app.clone();
     // Creating a window from inside an event handler deadlocks on Windows.
     tauri::async_runtime::spawn(async move {
@@ -94,7 +95,7 @@ pub fn run() {
             commands::microphones, commands::running_apps, commands::list_clips, commands::card_picture,
             commands::open_clip, commands::set_starred, commands::delete_clip, commands::reveal,
             commands::export_clip, commands::rename_clip, commands::copy_clip, commands::filmstrip, commands::mic_meter,
-            commands::test_clip, commands::start_benchmark, commands::last_benchmark, commands::check_update, commands::install_update,
+            commands::test_clip, commands::connect_game, commands::take_recap, commands::montage, commands::start_benchmark, commands::last_benchmark, commands::check_update, commands::install_update,
         ])
         .setup(|app| {
             let handle = app.handle();

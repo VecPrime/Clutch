@@ -14,7 +14,7 @@ use clipcore::settings::{Codec, Encoder, Settings};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::daemon::{Daemon, Msg, Status};
+use crate::daemon::{Daemon, Msg, Recap, Status};
 use crate::platform;
 
 type App<'a> = State<'a, Arc<Daemon>>;
@@ -234,22 +234,107 @@ pub fn mic_meter(app: AppHandle, device: Option<String>) {
     });
 }
 
-/// Records whatever is on screen for a few seconds and saves it.
+/// Records whatever is on screen for a few seconds, saves it, and opens the saved file to check it.
+/// Returns something worth telling the player even though it worked.
 #[tauri::command]
-pub async fn test_clip(daemon: App<'_>) -> Result<(), String> {
+pub async fn test_clip(daemon: App<'_>) -> Result<Option<String>, String> {
     let daemon = daemon.inner().clone();
     blocking(move || {
-        *daemon.test_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(12));
+        *daemon.test_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs(45));
         daemon.send(Msg::Refresh);
         std::thread::sleep(Duration::from_secs(7));
-        let ready = daemon.status.lock().unwrap().recording;
-        if ready {
-            daemon.send(Msg::Save { seconds: 5 });
-            std::thread::sleep(Duration::from_secs(1));
-        }
+        let result = check_test_clip(&daemon);
         *daemon.test_until.lock().unwrap() = None;
         daemon.send(Msg::Refresh);
-        if ready { Ok(()) } else { Err(format!("Recording did not start: {}", daemon.status.lock().unwrap().detail)) }
+        result
+    })
+    .await
+}
+
+fn check_test_clip(daemon: &Daemon) -> Result<Option<String>, String> {
+    if !daemon.status.lock().unwrap().recording {
+        return Err(format!("Recording did not start: {}", daemon.status.lock().unwrap().detail));
+    }
+    let before = daemon.last_save.lock().unwrap().0;
+    daemon.send(Msg::Save { seconds: 5 });
+    let asked = Instant::now();
+    let saved = loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let last = daemon.last_save.lock().unwrap().clone();
+        if last.0 > before {
+            break last.1.map_err(|e| format!("The clip could not be saved: {e}"))?;
+        }
+        if asked.elapsed() > Duration::from_secs(30) {
+            return Err("The clip was not saved".into());
+        }
+    };
+    let info = export::probe(&daemon.ffprobe, &saved).map_err(|e| format!("The saved clip cannot be opened: {e}"))?;
+    if info.width == 0 || info.duration < 1.0 {
+        return Err("The saved clip has no video in it".into());
+    }
+    let settings = daemon.settings.lock().unwrap().clone();
+    if !(settings.record_game_audio || settings.record_voice || settings.record_mic) {
+        return Ok(None);
+    }
+    if info.tracks.is_empty() {
+        return Err("The saved clip has video but no sound".into());
+    }
+    let silent = export::loudness(&daemon.ffmpeg, &saved, info.tracks.len()).iter().all(|db| *db < -80.0);
+    Ok(silent.then(|| "The clip saved, but it is completely silent. If something was playing, check your sound settings.".into()))
+}
+
+/// Writes or removes the file that lets CS2 or Dota 2 report kills.
+#[tauri::command]
+pub async fn connect_game(daemon: App<'_>, game: String, on: bool) -> Result<(), String> {
+    let daemon = daemon.inner().clone();
+    blocking(move || crate::games::connect(&daemon, &game, on)).await
+}
+
+/// Hands over the finished session once.
+#[tauri::command]
+pub fn take_recap(daemon: App) -> Option<Recap> {
+    daemon.recap.lock().unwrap().take()
+}
+
+#[derive(Deserialize)]
+pub struct Cut {
+    path: String,
+    start: f64,
+    end: f64,
+}
+
+/// Joins sections of several clips into one new video.
+#[tauri::command]
+pub async fn montage(app: AppHandle, daemon: App<'_>, cuts: Vec<Cut>, vertical: Option<Layout>) -> Result<PathBuf, String> {
+    let daemon = daemon.inner().clone();
+    blocking(move || {
+        // Each part is an open input to FFmpeg, and Windows limits how long a command can be.
+        if !(2..=30).contains(&cuts.len()) {
+            return Err("Pick between 2 and 30 clips".into());
+        }
+        let mut parts = Vec::new();
+        for cut in cuts {
+            let input = inside(&daemon, &cut.path)?;
+            let info = export::probe(&daemon.ffprobe, &input)?;
+            let (start, end) = (cut.start.max(0.0), cut.end.min(info.duration));
+            if end - start < 0.2 {
+                return Err("One of the sections is too short".into());
+            }
+            parts.push(export::Part { input, start, end, tracks: info.tracks.len() });
+        }
+        let out = library::new_clip_path(&daemon.folder(), "Montage").map_err(|e| e.to_string())?;
+        let work = cache(&daemon).join(format!("montage-{}", stem_for(&out)));
+        let made = export::montage(&daemon.ffmpeg, &parts, vertical, &work, &out);
+        if let Err(e) = made {
+            let _ = std::fs::remove_file(&out);
+            let _ = std::fs::remove_file(library::meta_path(&out));
+            return Err(e);
+        }
+        let duration = parts.iter().map(|p| p.end - p.start).sum();
+        // Starred, so the storage limit never throws away something made by hand.
+        let _ = library::write_meta(&out, &library::Meta { starred: true, duration, ..Default::default() });
+        let _ = app.emit("clips-changed", ());
+        Ok(out)
     })
     .await
 }

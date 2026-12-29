@@ -11,6 +11,8 @@ pub struct Meta {
     pub starred: bool,
     /// Marker positions in seconds from the start of the clip.
     pub markers: Vec<f64>,
+    /// Every marker was added by the game, not by hand, so it does not protect the clip.
+    pub auto: bool,
     pub duration: f64,
 }
 
@@ -150,7 +152,7 @@ pub fn over_cap(clips: &[Clip], cap_bytes: u64) -> Vec<String> {
         if total <= cap_bytes {
             break;
         }
-        if clip.ours && !clip.meta.starred && clip.meta.markers.is_empty() {
+        if clip.ours && !clip.meta.starred && (clip.meta.markers.is_empty() || clip.meta.auto) {
             total -= clip.bytes;
             doomed.push(clip.path.clone());
         }
@@ -164,7 +166,7 @@ mod tests {
 
     fn clip(name: &str, starred: bool, marked: bool, ours: bool) -> Clip {
         Clip { path: name.into(), name: name.into(), game: "g".into(), bytes: 10, modified: 0, ours,
-            meta: Meta { starred, markers: if marked { vec![1.0] } else { vec![] }, duration: 1.0 } }
+            meta: Meta { starred, markers: if marked { vec![1.0] } else { vec![] }, duration: 1.0, auto: false } }
     }
 
     #[test]

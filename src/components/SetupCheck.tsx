@@ -11,6 +11,7 @@ export default function SetupCheck() {
   const bar = useRef<HTMLDivElement>(null)
   const [micError, setMicError] = useState('')
   const [test, setTest] = useState<'idle' | 'running' | 'done' | string>('idle')
+  const [note, setNote] = useState('')
 
   useEffect(() => {
     if (!open || !settings?.recordMic) return
@@ -46,8 +47,9 @@ export default function SetupCheck() {
   const close = () => void update({ setupDone: true })
   const run = async () => {
     setTest('running')
+    setNote('')
     try {
-      await api.testClip()
+      setNote((await api.testClip()) ?? '')
       setTest('done')
     } catch (e) {
       setTest(String(e))
@@ -72,8 +74,9 @@ export default function SetupCheck() {
         </div>
         <div className="space-y-1.5">
           <div className="flex items-center gap-2 font-semibold"><Video className="size-4 text-sky-400" /> Test clip</div>
-          <p className="text-[12px] text-slate-500">Records your screen for a few seconds, then saves it to the Library.</p>
-          <button className="btn" disabled={test === 'running'} onClick={run}>{test === 'running' ? 'Recording…' : test === 'done' ? <><Check className="size-4 text-sky-400" /> Saved. Record another</> : 'Record a test clip'}</button>
+          <p className="text-[12px] text-slate-500">Records your screen for a few seconds, then saves it and opens the file to check it.</p>
+          <button className="btn" disabled={test === 'running'} onClick={run}>{test === 'running' ? 'Recording and checking…' : test === 'done' ? <><Check className="size-4 text-sky-400" /> Saved. Record another</> : 'Record a test clip'}</button>
+          {note && <p className="text-[12px] text-amber-300">{note}</p>}
           {!['idle', 'running', 'done'].includes(test) && <p className="text-[12px] text-rose-400">{test}</p>}
         </div>
         <div className="flex justify-end gap-2">

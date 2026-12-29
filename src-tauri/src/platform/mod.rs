@@ -9,6 +9,10 @@ mod popup;
 #[cfg(windows)]
 pub use popup::popup;
 #[cfg(windows)]
+mod pad;
+#[cfg(windows)]
+pub use pad::watch_pad;
+#[cfg(windows)]
 mod extra;
 #[cfg(windows)]
 pub use extra::*;

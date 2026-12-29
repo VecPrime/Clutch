@@ -66,6 +66,11 @@ impl Default for Hotkeys {
     }
 }
 
+/// Controller buttons that save the short replay.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum Pad { Off, #[default] ViewY, ViewRb, Sticks }
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -103,6 +108,15 @@ pub struct Settings {
     pub popup: bool,
     /// Puts a finished Discord export on the clipboard.
     pub copy_discord: bool,
+    /// Mark kills and wins reported by these games.
+    pub auto_cs2: bool,
+    pub auto_dota: bool,
+    pub auto_league: bool,
+    /// Also save a clip when that happens, not only mark it.
+    pub auto_save: bool,
+    pub pad: Pad,
+    /// Show the session's clips after a game is closed.
+    pub recap: bool,
     /// The first-run check has been seen.
     pub setup_done: bool,
 }
@@ -138,6 +152,12 @@ impl Default for Settings {
             chime: true,
             popup: true,
             copy_discord: true,
+            auto_cs2: false,
+            auto_dota: false,
+            auto_league: true,
+            auto_save: true,
+            pad: Pad::ViewY,
+            recap: true,
             setup_done: false,
         }
     }

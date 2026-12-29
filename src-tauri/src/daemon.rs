@@ -3,13 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use clipcore::audio::{Timeline, TRACKS};
 use clipcore::clock::now_us;
+use clipcore::events::Moment;
 use clipcore::export::{self, Job};
 use clipcore::ffargs::{self, Source};
 use clipcore::library::{self, Meta};
@@ -17,12 +18,17 @@ use clipcore::policy::{self, Conditions, Decision, Window};
 use clipcore::ring::{self, Ring, Segment};
 use clipcore::session::{Recording, Session, Shared};
 use clipcore::settings::{BufferMode, Codec, Encoder, Settings, Video};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::platform::{self, AudioCapture, AudioPlan};
 
 const CHIME: &[u8] = include_bytes!("../chime.wav");
+const ERROR_SOUND: &[u8] = include_bytes!("../error.wav");
+/// A kill is saved once nothing else has happened for this long, so a streak becomes one clip.
+const QUIET: Duration = Duration::from_secs(8);
+/// A streak is saved by now even if it is still going.
+const LONGEST_STREAK: Duration = Duration::from_secs(45);
 /// How long a game may be out of focus before the encoder is shut down.
 const GRACE: Duration = Duration::from_secs(4);
 /// How long a paused buffer is kept before its memory is returned.
@@ -34,6 +40,8 @@ pub enum Msg {
     Save { seconds: u32 },
     ToggleRecord,
     Marker,
+    /// A game reported a kill or a win.
+    Moment { exe: &'static str, moment: Moment },
     TogglePause,
     Ended { id: u32, errors: String },
     Quit(Sender<()>),
@@ -51,6 +59,12 @@ pub struct Status {
     pub buffered_secs: u32,
 }
 
+#[derive(Serialize, Clone)]
+pub struct Recap {
+    pub game: String,
+    pub paths: Vec<String>,
+}
+
 pub struct Daemon {
     pub settings: Mutex<Settings>,
     pub status: Mutex<Status>,
@@ -64,9 +78,15 @@ pub struct Daemon {
     /// Set while the benchmark measures the game without recording.
     pub bench_hold: std::sync::atomic::AtomicBool,
     /// The encoder's process, for the benchmark.
-    pub encoder_pid: std::sync::atomic::AtomicU32,
+    pub encoder_pid: AtomicU32,
     /// The program being recorded now.
     pub recorded_exe: Mutex<String>,
+    /// Counts finished saves and keeps how the last one went, so the test clip can check it.
+    pub last_save: Mutex<(u64, Result<PathBuf, String>)>,
+    /// Saves still being written.
+    saving: AtomicU32,
+    /// The clips of a session that just ended, waiting for the window to show them.
+    pub recap: Mutex<Option<Recap>>,
     tx: Sender<Msg>,
 }
 
@@ -131,6 +151,9 @@ pub fn start(app: &AppHandle) -> Result<Arc<Daemon>, Box<dyn std::error::Error>>
         bench_hold: Default::default(),
         encoder_pid: Default::default(),
         recorded_exe: Default::default(),
+        last_save: Mutex::new((0, Err("Nothing has been saved yet".into()))),
+        saving: Default::default(),
+        recap: Default::default(),
         tx: tx.clone(),
     });
 
@@ -138,6 +161,19 @@ pub fn start(app: &AppHandle) -> Result<Arc<Daemon>, Box<dyn std::error::Error>>
     platform::watch_foreground(move || {
         let _ = changed.send(Msg::Refresh);
     });
+
+    let pressed = daemon.clone();
+    platform::watch_pad(
+        {
+            let daemon = daemon.clone();
+            move || daemon.settings.lock().unwrap().pad
+        },
+        move || {
+            let seconds = pressed.settings.lock().unwrap().short_secs;
+            pressed.send(Msg::Save { seconds });
+        },
+    );
+    crate::games::start(daemon.clone());
 
     let (app, shared) = (app.clone(), daemon.clone());
     std::thread::spawn(move || {
@@ -148,17 +184,45 @@ pub fn start(app: &AppHandle) -> Result<Arc<Daemon>, Box<dyn std::error::Error>>
     Ok(daemon)
 }
 
+/// What the last encoder check found, and what it was found on.
+#[derive(Serialize, Deserialize)]
+struct Probed {
+    on: String,
+    caps: HashMap<Encoder, Vec<Codec>>,
+}
+
+fn probed_path(daemon: &Daemon) -> PathBuf {
+    daemon.data.join("encoders.json")
+}
+
+/// Changes with an update of Clutch or FFmpeg, a new graphics card or a new graphics driver.
+fn hardware_key(app: &AppHandle, daemon: &Daemon) -> String {
+    let ffmpeg = fs::metadata(&daemon.ffmpeg).map(|m| (m.len(), m.modified().ok())).ok();
+    format!("{} {ffmpeg:?} {}", app.package_info().version, platform::graphics_signature())
+}
+
+/// Testing the encoders runs FFmpeg up to nine times, so the answer is kept until something changes.
 fn detect_encoders(app: &AppHandle, daemon: &Daemon) {
-    let mut found = HashMap::new();
-    for encoder in ffargs::HARDWARE {
-        let codecs: Vec<Codec> = [Codec::H264, Codec::Hevc, Codec::Av1]
-            .into_iter()
-            .filter(|c| clipcore::proc::run(&daemon.ffmpeg, &ffargs::probe(encoder, *c)).is_ok())
-            .collect();
-        if !codecs.is_empty() {
-            found.insert(encoder, codecs);
+    let on = hardware_key(app, daemon);
+    let kept = fs::read(probed_path(daemon)).ok().and_then(|b| serde_json::from_slice::<Probed>(&b).ok()).filter(|p| p.on == on);
+    let found = kept.map(|p| p.caps).unwrap_or_else(|| {
+        let mut found = HashMap::new();
+        for encoder in ffargs::HARDWARE {
+            let codecs: Vec<Codec> = [Codec::H264, Codec::Hevc, Codec::Av1]
+                .into_iter()
+                .filter(|c| clipcore::proc::run(&daemon.ffmpeg, &ffargs::probe(encoder, *c)).is_ok())
+                .collect();
+            if !codecs.is_empty() {
+                found.insert(encoder, codecs);
+            }
         }
-    }
+        // Finding nothing may be a passing driver problem, so that is not remembered.
+        if !found.is_empty() {
+            let kept = Probed { on, caps: found.clone() };
+            let _ = fs::write(probed_path(daemon), serde_json::to_vec(&kept).unwrap_or_default());
+        }
+        found
+    });
     let _ = daemon.caps.set(found);
     let _ = app.emit("caps", daemon.caps.get());
 }
@@ -205,7 +269,15 @@ struct Buffer {
     /// What the game is called in the library.
     name: String,
     shared: Arc<Shared>,
-    markers: Vec<i64>,
+    /// When each marker was added, and whether the game added it.
+    markers: Vec<(i64, bool)>,
+}
+
+/// A game that is open, for the recap once it closes.
+struct Playing {
+    exe: String,
+    name: String,
+    since: u64,
 }
 
 struct Running {
@@ -238,6 +310,12 @@ struct Controller {
     failures: u32,
     retry_at: Option<Instant>,
     problem: Option<String>,
+    /// The player has been told that capture stopped.
+    outage: bool,
+    /// First and latest moment not yet saved.
+    streak: Option<(Instant, Instant)>,
+    playing: Option<Playing>,
+    recap_due: Option<Playing>,
 }
 
 impl Controller {
@@ -246,6 +324,7 @@ impl Controller {
             app, daemon, buffer: None, running: None, next_id: 1, paused_by_user: false, battery: false,
             editors: HashMap::new(), editor_busy: false, last_sample: Instant::now() - Duration::from_secs(60),
             lost_focus: None, idle_since: None, failed: HashSet::new(), direct: HashSet::new(), voice_pids: Vec::new(), failures: 0, retry_at: None, problem: None,
+            outage: false, streak: None, playing: None, recap_due: None,
         }
     }
 
@@ -256,11 +335,18 @@ impl Controller {
                 Ok(Msg::Save { seconds }) => self.save(seconds),
                 Ok(Msg::ToggleRecord) => self.toggle_record(),
                 Ok(Msg::Marker) => self.marker(),
+                Ok(Msg::Moment { exe, moment }) => self.moment(exe, moment),
                 Ok(Msg::TogglePause) => self.paused_by_user = !self.paused_by_user,
                 Ok(Msg::Ended { id, errors }) => self.ended(id, errors),
                 Ok(Msg::Quit(done)) => {
+                    self.save_streak(true);
                     self.finish_manual();
                     self.running = None;
+                    // Saves under way still read the buffer, so they get a few seconds.
+                    let asked = Instant::now();
+                    while self.daemon.saving.load(Ordering::SeqCst) > 0 && asked.elapsed() < Duration::from_secs(6) {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                     self.buffer = None;
                     // Give a save in progress its job file; the remux resumes next start if cut off.
                     let _ = fs::remove_dir_all(self.daemon.data.join("buffer"));
@@ -270,7 +356,10 @@ impl Controller {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
             self.sample_system();
+            self.save_streak(false);
             self.apply();
+            self.check_recovered();
+            self.check_recap();
             self.publish();
         }
     }
@@ -295,6 +384,81 @@ impl Controller {
         self.editor_busy = busy;
         if self.running.is_some() {
             self.find_voice();
+        }
+        if self.playing.as_ref().is_some_and(|p| !platform::running(&p.exe)) {
+            self.save_streak(true);
+            self.finish_manual();
+            self.recap_due = self.playing.take();
+        }
+    }
+
+    /// Once a closed game's last clips are written, offers to go through them.
+    fn check_recap(&mut self) {
+        if self.daemon.saving.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let Some(done) = self.recap_due.take() else { return };
+        if !self.daemon.settings.lock().unwrap().recap {
+            return;
+        }
+        let paths: Vec<String> = library::scan(&self.daemon.folder()).into_iter()
+            .filter(|c| c.ours && c.game == done.name && c.modified >= done.since)
+            .map(|c| c.path)
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        *self.daemon.recap.lock().unwrap() = Some(Recap { game: done.name, paths });
+        crate::show(&self.app);
+        let _ = self.app.emit("recap", ());
+    }
+
+    fn moment(&mut self, exe: &str, moment: Moment) {
+        let auto_save = self.daemon.settings.lock().unwrap().auto_save;
+        let Some(buffer) = self.buffer.as_mut().filter(|b| b.key.exe.eq_ignore_ascii_case(exe)) else { return };
+        if self.running.is_none() {
+            return;
+        }
+        buffer.markers.push((now_us(), true));
+        if auto_save {
+            let now = Instant::now();
+            let first = self.streak.map_or(now, |s| s.0);
+            self.streak = Some((first, now));
+        }
+        self.toast(if moment == Moment::Win { "Win marked" } else { "Kill marked" });
+    }
+
+    fn save_streak(&mut self, now: bool) {
+        let Some((first, latest)) = self.streak else { return };
+        if !now && latest.elapsed() < QUIET && first.elapsed() < LONGEST_STREAK {
+            return;
+        }
+        self.streak = None;
+        let settings = self.daemon.settings.lock().unwrap().clone();
+        // Long enough to show what led up to the first one.
+        let seconds = settings.short_secs.max(first.elapsed().as_secs() as u32 + 12).min(settings.buffer_secs);
+        self.start_save(seconds, true);
+    }
+
+    /// Says when capture is back after the player was told it stopped.
+    fn check_recovered(&mut self) {
+        // A hung capture is old enough too, so pictures must actually be arriving.
+        let flowing = self.buffer.as_ref().is_some_and(|b| now_us() - b.shared.last_video_us.load(Ordering::Relaxed) < 3_000_000);
+        if !flowing || !self.running.as_ref().is_some_and(|r| r.started.elapsed() > Duration::from_secs(8)) {
+            return;
+        }
+        self.failures = 0;
+        if self.outage {
+            self.outage = false;
+            self.notify("Recording again");
+        }
+    }
+
+    /// Tells the player capture stopped, once until it comes back.
+    fn lost_capture(&mut self) {
+        if !self.outage {
+            self.outage = true;
+            self.warn("Clutch stopped recording", "Capture stopped. Clutch is trying to restart it.");
         }
     }
 
@@ -368,6 +532,7 @@ impl Controller {
         let key = Key { exe: exe.clone(), video: video.clone(), size: ffargs::output_size(width, height, video.height), mode: settings.buffer_mode, seconds: settings.buffer_secs };
 
         if self.buffer.as_ref().is_none_or(|b| b.key != key) {
+            self.save_streak(true);
             self.finish_manual();
             self.running = None;
             self.buffer = None;
@@ -381,6 +546,7 @@ impl Controller {
                         Ok(ring) => ring,
                         Err(e) => {
                             self.problem = Some(format!("The disk buffer could not be created: {e}"));
+                            self.lost_capture();
                             return;
                         }
                     }
@@ -397,8 +563,17 @@ impl Controller {
             };
             self.buffer = Some(Buffer { name, key: key.clone(), shared: Shared::new(ring, Timeline::new(settings.buffer_secs)), markers: Vec::new() });
             self.failures = 0;
+            self.outage = false;
         }
-        let shared = self.buffer.as_ref().unwrap().shared.clone();
+        let buffer = self.buffer.as_ref().unwrap();
+        // Also true when a game is reopened while its buffer is still held.
+        if let Some(w) = &window {
+            if self.playing.as_ref().is_none_or(|p| !p.exe.eq_ignore_ascii_case(&w.exe)) {
+                let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                self.playing = Some(Playing { exe: w.exe.clone(), name: buffer.name.clone(), since });
+            }
+        }
+        let shared = buffer.shared.clone();
 
         let encoder = self.pick_encoder(settings.encoder, video.codec);
         let convert = !self.direct.contains(&encoder);
@@ -438,6 +613,12 @@ impl Controller {
                 return;
             }
             self.running = None;
+            if stalled {
+                self.failures += 1;
+                if self.failures >= 2 {
+                    self.lost_capture();
+                }
+            }
         }
         if self.retry_at.is_some_and(|t| Instant::now() < t) {
             return;
@@ -460,6 +641,7 @@ impl Controller {
             Err(e) => {
                 self.problem = Some(format!("The recorder could not start: {e}"));
                 self.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                self.lost_capture();
             }
         }
     }
@@ -480,6 +662,8 @@ impl Controller {
                 self.direct.insert(run.encoder);
             } else {
                 self.failed.insert(run.encoder);
+                // What the last check found no longer holds.
+                let _ = fs::remove_file(probed_path(&self.daemon));
             }
             self.failures = 0;
         }
@@ -488,50 +672,81 @@ impl Controller {
         self.problem = Some(format!("Restarting capture: {line}"));
         let _ = fs::write(self.daemon.data.join("last-capture-error.txt"), errors);
         run.session.stop();
+        if self.failures >= 2 || self.failed.contains(&run.encoder) {
+            self.lost_capture();
+        }
     }
 
     fn toast(&self, text: impl Into<String>) {
         let _ = self.app.emit("toast", text.into());
     }
 
+    /// A confirmation, in the window and over the game.
+    fn notify(&self, text: &str) {
+        self.toast(text);
+        if self.daemon.settings.lock().unwrap().popup {
+            platform::popup(text);
+        }
+    }
+
+    /// Something did not happen. Seen over the game and heard, so nobody plays on thinking it did.
+    fn warn(&self, short: &str, long: &str) {
+        self.toast(long);
+        let settings = self.daemon.settings.lock().unwrap();
+        if settings.popup {
+            platform::popup(short);
+        }
+        if settings.chime {
+            platform::play_sound(ERROR_SOUND);
+        }
+    }
+
     fn marker(&mut self) {
         match self.buffer.as_mut() {
             Some(b) if self.running.is_some() => {
-                b.markers.push(now_us());
-                self.toast("Marker added");
+                b.markers.push((now_us(), false));
+                self.notify("Marker added");
             }
-            _ => self.toast("Nothing is being recorded"),
+            _ => self.warn("No marker: not recording", "Nothing is being recorded"),
         }
     }
 
     fn save(&mut self, seconds: u32) {
-        let Some(buffer) = &self.buffer else { return self.toast("The replay buffer is empty") };
+        if self.buffer.is_none() {
+            return self.warn("Nothing to save yet", "The replay buffer is empty");
+        }
+        self.start_save(seconds, false);
+    }
+
+    fn start_save(&mut self, seconds: u32, auto: bool) {
+        let Some(buffer) = &self.buffer else { return };
         let settings = self.daemon.settings.lock().unwrap().clone();
         let (app, daemon, shared) = (self.app.clone(), self.daemon.clone(), buffer.shared.clone());
         let (markers, game) = (buffer.markers.clone(), buffer.name.clone());
         let live = self.running.is_some();
+        daemon.saving.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             // The last moments are still on their way out of the encoder.
             if live {
                 std::thread::sleep(Duration::from_millis(350));
             }
             let result = save_replay(&daemon, &shared, &settings, seconds, &game, &markers);
-            report(&app, &daemon, &settings, result);
+            report(&app, &daemon, &settings, result, auto);
         });
     }
 
     fn toggle_record(&mut self) {
-        let Some(buffer) = &self.buffer else { return self.toast("Start a game first, or turn on Record desktop") };
+        let Some(buffer) = &self.buffer else { return self.warn("Not recording: no game", "Start a game first, or turn on Record desktop") };
         if buffer.shared.recording.lock().unwrap().is_some() {
             return self.finish_manual();
         }
         if self.running.is_none() {
-            return self.toast("Nothing is being captured right now");
+            return self.warn("Not recording: no capture", "Nothing is being captured right now");
         }
         let dir = self.daemon.data.join("pending").join(format!("manual-{}", now_us()));
         match buffer.shared.start_recording(&dir) {
-            Ok(()) => self.toast("Recording started"),
-            Err(e) => self.toast(format!("Recording could not start: {e}")),
+            Ok(()) => self.notify("Recording started"),
+            Err(e) => self.warn("Recording did not start", &format!("Recording could not start: {e}")),
         }
     }
 
@@ -541,9 +756,10 @@ impl Controller {
         let settings = self.daemon.settings.lock().unwrap().clone();
         let (app, daemon) = (self.app.clone(), self.daemon.clone());
         let (markers, game) = (buffer.markers.clone(), buffer.name.clone());
+        daemon.saving.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             let result = save_recording(&daemon, &recording, &settings, &game, &markers);
-            report(&app, &daemon, &settings, result);
+            report(&app, &daemon, &settings, result, false);
         });
     }
 
@@ -575,37 +791,41 @@ fn tracks(settings: &Settings) -> Vec<usize> {
 }
 
 /// Where markers fall inside a clip made of these stretches.
-fn markers_in(spans: &[(i64, i64)], markers: &[i64]) -> (Vec<f64>, f64) {
-    let (mut found, mut before) = (Vec::new(), 0);
+fn markers_in(spans: &[(i64, i64)], markers: &[(i64, bool)]) -> Meta {
+    let (mut found, mut before, mut auto) = (Vec::new(), 0, true);
     for &(start, end) in spans {
-        found.extend(markers.iter().filter(|m| (start..=end).contains(*m)).map(|m| (before + m - start) as f64 / 1e6));
+        for &(at, by_game) in markers.iter().filter(|m| (start..=end).contains(&m.0)) {
+            found.push((before + at - start) as f64 / 1e6);
+            auto &= by_game;
+        }
         before += end - start;
     }
-    (found, before as f64 / 1e6)
+    let auto = auto && !found.is_empty();
+    Meta { starred: false, markers: found, duration: before as f64 / 1e6, auto }
 }
 
-fn save_replay(daemon: &Daemon, shared: &Shared, settings: &Settings, seconds: u32, game: &str, markers: &[i64]) -> Result<PathBuf, String> {
+fn save_replay(daemon: &Daemon, shared: &Shared, settings: &Settings, seconds: u32, game: &str, markers: &[(i64, bool)]) -> Result<PathBuf, String> {
     let segments: Vec<Segment> = shared.ring.lock().unwrap().slice(seconds as i64 * 1_000_000).map_err(|e| e.to_string())?;
     if segments.is_empty() {
         return Err("The replay buffer is empty".into());
     }
     let spans: Vec<(i64, i64)> = segments.iter().map(|s| (s.start_us, s.end_us)).collect();
-    let (markers, duration) = markers_in(&spans, markers);
+    let meta = markers_in(&spans, markers);
     let output = library::new_clip_path(Path::new(&settings.folder), game).map_err(|e| format!("The clip folder is not writable: {e}"))?;
-    let job = Job { output, tracks: tracks(settings), denoise: settings.noise_suppression, meta: Meta { starred: false, markers, duration } };
+    let job = Job { output, tracks: tracks(settings), denoise: settings.noise_suppression, meta };
     let dir = daemon.data.join("pending").join(format!("clip-{}", now_us()));
     export::dump(&dir, &segments, &shared.audio, &job)?;
     export::finish(&daemon.ffmpeg, &dir)
 }
 
-fn save_recording(daemon: &Daemon, recording: &Recording, settings: &Settings, game: &str, markers: &[i64]) -> Result<PathBuf, String> {
+fn save_recording(daemon: &Daemon, recording: &Recording, settings: &Settings, game: &str, markers: &[(i64, bool)]) -> Result<PathBuf, String> {
     if recording.parts.is_empty() {
         let _ = fs::remove_dir_all(&recording.dir);
         return Err("The recording was too short to keep".into());
     }
     let output = library::new_clip_path(Path::new(&settings.folder), game).map_err(|e| format!("The clip folder is not writable: {e}"))?;
-    let (markers, _) = markers_in(&[(recording.started_us, now_us())], markers);
-    let job = Job { output: output.clone(), tracks: tracks(settings), denoise: settings.noise_suppression, meta: Meta { starred: false, markers, duration: 0.0 } };
+    let meta = Meta { duration: 0.0, ..markers_in(&[(recording.started_us, now_us())], markers) };
+    let job = Job { output: output.clone(), tracks: tracks(settings), denoise: settings.noise_suppression, meta };
     let clip = export::finish_recording(&daemon.ffmpeg, recording, &job)?;
     if let Ok(info) = export::probe(&daemon.ffprobe, &clip) {
         let mut meta = job.meta;
@@ -632,16 +852,23 @@ fn recycle_old(folder: &Path, cap_gb: u32) -> usize {
 fn prune_cache(cache: &Path) {
     let month = Duration::from_secs(30 * 24 * 60 * 60);
     for file in fs::read_dir(cache).into_iter().flatten().flatten() {
-        if file.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > month)) {
+        if file.path().is_dir() {
+            let _ = fs::remove_dir_all(file.path());
+        } else if file.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > month)) {
             let _ = fs::remove_file(file.path());
         }
     }
 }
 
-fn report(app: &AppHandle, daemon: &Daemon, settings: &Settings, result: Result<PathBuf, String>) {
+fn report(app: &AppHandle, daemon: &Daemon, settings: &Settings, result: Result<PathBuf, String>, auto: bool) {
+    {
+        let mut last = daemon.last_save.lock().unwrap();
+        *last = (last.0 + 1, result.clone());
+    }
     match result {
         Ok(_) => {
-            if settings.chime {
+            // Clips the game asked for stay quiet, or every kill would chime.
+            if settings.chime && !auto {
                 platform::play_sound(CHIME);
             }
             let recycled = if settings.auto_delete { recycle_old(&daemon.folder(), settings.cap_gb) } else { 0 };
@@ -661,7 +888,11 @@ fn report(app: &AppHandle, daemon: &Daemon, settings: &Settings, result: Result<
             if settings.popup {
                 platform::popup("Clip not saved");
             }
+            if settings.chime {
+                platform::play_sound(ERROR_SOUND);
+            }
             let _ = app.emit("toast", format!("Could not save: {e}"));
         }
     }
+    daemon.saving.fetch_sub(1, Ordering::SeqCst);
 }

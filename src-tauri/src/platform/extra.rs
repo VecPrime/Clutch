@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, Interface, HSTRING, PCWSTR};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
@@ -75,4 +77,32 @@ pub fn free_space_gb(folder: &Path) -> Option<u64> {
     let mut free = 0u64;
     unsafe { GetDiskFreeSpaceExW(PCWSTR(folder.as_ptr()), Some(&mut free), None, None).ok()? };
     Some(free >> 30)
+}
+
+/// Names the graphics cards and their driver versions.
+pub fn graphics_signature() -> String {
+    let mut found = String::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return found };
+        let mut index = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(index) {
+            index += 1;
+            let Ok(info) = adapter.GetDesc1() else { continue };
+            let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0);
+            found += &format!("{:x}:{:x}:{driver};", info.VendorId, info.DeviceId);
+        }
+    }
+    found
+}
+
+/// Where Steam is installed.
+pub fn steam_folder() -> Option<std::path::PathBuf> {
+    let mut buffer = [0u16; 520];
+    let mut bytes = size_of_val(&buffer) as u32;
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Valve\\Steam"), w!("SteamPath"), RRF_RT_REG_SZ, None,
+            Some(buffer.as_mut_ptr().cast()), Some(&mut bytes)).ok().ok()?;
+    }
+    let text = String::from_utf16_lossy(&buffer[..(bytes as usize / 2).saturating_sub(1)]);
+    Some(text.into())
 }

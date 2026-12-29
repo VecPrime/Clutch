@@ -89,6 +89,34 @@ function Matrix() {
 
 const gb = (bytes: number) => `${(bytes / 2 ** 30).toFixed(bytes < 10 * 2 ** 30 ? 1 : 0)} GB`
 
+/** Kills and wins that games report themselves, and saving without a keyboard. */
+function Automatic() {
+  const s = useStore((x) => x.settings)!
+  const update = useStore((x) => x.update)
+  const toast = useStore((x) => x.toast)
+  // Saved only if the file in the game's folder could be written.
+  const link = (game: 'cs2' | 'dota', key: 'autoCs2' | 'autoDota', on: boolean) =>
+    api.connectGame(game, on).then(() => update({ [key]: on })).catch(toast)
+  return (
+    <Card title="Automatic clips">
+      <Toggle label="League of Legends" hint="Kills and wins. Nothing to set up." on={s.autoLeague} onChange={(autoLeague) => update({ autoLeague })} />
+      <Toggle label="Counter-Strike 2" hint="Adds one small settings file to the game. Restart CS2 after turning this on." on={s.autoCs2} onChange={(on) => link('cs2', 'autoCs2', on)} />
+      <Toggle label="Dota 2" hint="Also add -gamestateintegration to Dota’s launch options in Steam, then restart it." on={s.autoDota} onChange={(on) => link('dota', 'autoDota', on)} />
+      <Toggle label="Save a clip each time" hint="Off: kills are only marked on clips you save yourself. A streak becomes one clip." on={s.autoSave} onChange={(autoSave) => update({ autoSave })} />
+      <p className="pb-2 text-[12px] text-slate-500">These use each game’s own live data feed. Fortnite does not have one.</p>
+      <Field label="Save from a controller" hint="Saves the short replay. Xbox pads, and others through Steam Input.">
+        <select className="field !w-56" value={s.pad} onChange={(e) => update({ pad: e.target.value as typeof s.pad })}>
+          <option value="off">Off</option>
+          <option value="viewY">Hold View, press Y</option>
+          <option value="viewRb">Hold View, press RB</option>
+          <option value="sticks">Click both sticks</option>
+        </select>
+      </Field>
+      <Toggle label="Recap after a game" hint="When a game closes, show what you saved so you can keep the best." on={s.recap} onChange={(recap) => update({ recap })} />
+    </Card>
+  )
+}
+
 /** Clips are kept for ever unless the user turns on tidying, and says yes to what it will do now. */
 function Storage() {
   const s = useStore((x) => x.settings)!
@@ -101,7 +129,7 @@ function Storage() {
   const overBy = (cap: number) => {
     let left = total
     return clips.slice(1).reverse().filter((c) => {
-      if (left <= cap * 2 ** 30 || !c.ours || c.meta.starred || c.meta.markers.length) return false
+      if (left <= cap * 2 ** 30 || !c.ours || c.meta.starred || (c.meta.markers.length && !c.meta.auto)) return false
       left -= c.bytes
       return true
     }).length
@@ -120,7 +148,7 @@ function Storage() {
       <Toggle label="Delete old clips automatically" hint="Off: nothing is ever removed for you." on={s.autoDelete}
         onChange={(on) => { setAsking(null); if (on) limit(s.capGb); else void update({ autoDelete: false }) }} />
       {s.autoDelete && (
-        <Field label="When clips pass" hint="The oldest go to the Recycle Bin. Starred, marked and exported files stay.">
+        <Field label="When clips pass" hint="The oldest go to the Recycle Bin. Starred clips, ones you marked and exported files stay.">
           <NumberInput value={s.capGb} min={5} max={20000} suffix="GB" onChange={limit} />
         </Field>
       )}
@@ -175,10 +203,12 @@ export default function Settings() {
           {hotkey('record', 'Start or stop recording')}
           {hotkey('marker', 'Drop a marker')}
           {boot.hotkeyProblems.length > 0 && <p className="text-[12px] text-amber-300">Already used by another program: {boot.hotkeyProblems.join(', ')}. The NVIDIA overlay often owns Alt+F9 and Alt+F10.</p>}
-          <Toggle label="Chime when a clip is saved" on={s.chime} onChange={(chime) => update({ chime })} />
-          <Toggle label="“Clip saved” popup" hint="A small corner notice. Exclusive fullscreen games can hide it." on={s.popup} onChange={(popup) => update({ popup })} />
+          <Toggle label="Sounds" hint="A chime when a clip saves, and a low tone when something fails." on={s.chime} onChange={(chime) => update({ chime })} />
+          <Toggle label="In-game notices" hint="Small corner popups for saves and problems. Exclusive fullscreen games can hide them." on={s.popup} onChange={(popup) => update({ popup })} />
           <Toggle label="Copy Discord exports" hint="Press Ctrl+V in a chat to send one." on={s.copyDiscord} onChange={(copyDiscord) => update({ copyDiscord })} />
         </Card>
+
+        <Automatic />
 
         <Matrix />
 

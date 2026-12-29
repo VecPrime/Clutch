@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { api } from './api'
 import { applyLook, savedLook, type Look } from './look'
-import type { Boot, Caps, Clip, Settings, Status } from './types'
+import type { Boot, Caps, Clip, Recap, Settings, Status } from './types'
 
 export type Tab = 'library' | 'trimmer' | 'profiles' | 'settings' | 'appearance'
 
@@ -17,6 +17,9 @@ interface State {
   caps: Caps | null
   clips: Clip[] | null
   open: Clip | null
+  /** Clips being put together, and the session being looked back on. */
+  montage: Clip[] | null
+  recap: Recap | null
   toasts: { id: number; text: string }[]
   set: (patch: Partial<State>) => void
   toast: (text: unknown) => void
@@ -45,6 +48,8 @@ export const useStore = create<State>((set, get) => ({
   caps: null,
   clips: null,
   open: null,
+  montage: null,
+  recap: null,
   toasts: [],
   set: (patch) => set(patch),
   toast: (text) => {

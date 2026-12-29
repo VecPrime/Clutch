@@ -320,6 +320,80 @@ pub fn vertical(ffmpeg: &Path, input: &Path, output: &Path, start: f64, end: f64
     proc::run(ffmpeg, &args)
 }
 
+/// The loudest moment of each audio track in decibels; silence is about -91.
+pub fn loudness(ffmpeg: &Path, input: &Path, tracks: usize) -> Vec<f64> {
+    (0..tracks).map(|i| {
+        let map = format!("0:a:{i}");
+        let out = proc::command(ffmpeg).args(["-hide_banner", "-nostdin", "-i"]).arg(input)
+            .args(["-map", map.as_str(), "-af", "volumedetect", "-f", "null", "-"]).output();
+        let text = out.map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default();
+        text.split("max_volume:").nth(1).and_then(|t| t.split_whitespace().next()?.parse().ok()).unwrap_or(-91.0)
+    }).collect()
+}
+
+/// One stretch of one clip, on its way into a montage.
+pub struct Part {
+    pub input: PathBuf,
+    pub start: f64,
+    pub end: f64,
+    pub tracks: usize,
+}
+
+/// One part brought to the montage's size, frame rate and stereo sound, so clips from
+/// different games can be joined. `vertical` is 9:16.
+fn part_args(p: &Part, vertical: Option<Layout>, output: &Path) -> Vec<String> {
+    let mut args = base();
+    let len = p.end - p.start;
+    args.extend(["-ss".into(), format!("{:.3}", p.start), "-t".into(), format!("{len:.3}"), "-i".into(), s(&p.input)]);
+    let fill = "scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920";
+    let end = "fps=60,setsar=1,format=yuv420p[v];";
+    let mut graph = match vertical {
+        None => format!("[0:v:0]scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,{end}"),
+        Some(Layout::Blur) => format!("[0:v:0]split[b][f];[b]{fill},gblur=sigma=28,eq=brightness=-0.08[bg];[f]scale=1080:-2:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,{end}"),
+        Some(_) => format!("[0:v:0]{fill},{end}"),
+    };
+    // Sound is padded or cut to the picture's length, or later parts would drift.
+    let fit = format!("aresample=48000,aformat=channel_layouts=stereo,apad,atrim=0:{len:.3}[a]");
+    graph += &match p.tracks {
+        0 => format!("anullsrc=r=48000:cl=stereo,atrim=0:{len:.3}[a]"),
+        1 => format!("[0:a:0]{fit}"),
+        n => {
+            let all: String = (0..n).map(|t| format!("[0:a:{t}]")).collect();
+            format!("{all}amix=inputs={n}:normalize=0,alimiter=limit=0.95,{fit}")
+        }
+    };
+    args.extend(["-filter_complex".into(), graph]);
+    // Sound stays uncompressed here, so the joins have no gaps or clicks.
+    args.extend(["-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-c:a", "pcm_s16le"].map(String::from));
+    args.push(s(output));
+    args
+}
+
+/// Joins stretches of clips into one video. Parts are rendered one at a time, which keeps memory
+/// low however many there are, then joined without encoding the picture again.
+pub fn montage(ffmpeg: &Path, parts: &[Part], vertical: Option<Layout>, work: &Path, output: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(work).map_err(|e| e.to_string())?;
+    let done = (|| {
+        let mut list = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            let name = format!("part{i}.mkv");
+            proc::run(ffmpeg, &part_args(part, vertical, &work.join(&name)))?;
+            // Read beside the list itself, so no folder name ever needs quoting.
+            list += &format!("file '{name}'\n");
+        }
+        let listed = work.join("list.txt");
+        std::fs::write(&listed, list).map_err(|e| e.to_string())?;
+        let mut args = base();
+        args.extend(["-f", "concat", "-i"].map(String::from));
+        args.push(s(&listed));
+        args.extend(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
+        args.push(s(output));
+        proc::run(ffmpeg, &args)
+    })();
+    let _ = std::fs::remove_dir_all(work);
+    done
+}
+
 /// Splits each audio track into its own small file, so the trimmer can play and mix them live.
 pub fn split_tracks(ffmpeg: &Path, input: &Path, dir: &Path, stem: &str, tracks: usize) -> Result<Vec<PathBuf>, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;

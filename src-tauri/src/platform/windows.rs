@@ -174,6 +174,10 @@ fn processes() -> Vec<(u32, u32, String)> {
 }
 
 /// The top process of each running copy of an app; capturing its tree covers the helpers.
+pub fn running(exe: &str) -> bool {
+    processes().iter().any(|p| p.2.eq_ignore_ascii_case(exe))
+}
+
 pub fn roots(exe: &str) -> Vec<u32> {
     let all = processes();
     let names: HashMap<u32, &str> = all.iter().map(|p| (p.0, p.2.as_str())).collect();

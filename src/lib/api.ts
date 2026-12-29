@@ -2,7 +2,7 @@ import { convertFileSrc, invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
-import type { Benchmark, Boot, Clip, ExportJob, Opened, Settings } from './types'
+import type { Benchmark, Boot, Clip, Cut, ExportJob, Opened, Recap, Settings } from './types'
 
 export const api = {
   boot: () => invoke<Boot>('boot'),
@@ -23,7 +23,10 @@ export const api = {
   copyClip: (path: string) => invoke('copy_clip', { path }),
   filmstrip: (path: string) => invoke<string>('filmstrip', { path }),
   micMeter: (device: string | null) => invoke('mic_meter', { device }),
-  testClip: () => invoke('test_clip'),
+  testClip: () => invoke<string | null>('test_clip'),
+  connectGame: (game: 'cs2' | 'dota', on: boolean) => invoke('connect_game', { game, on }),
+  takeRecap: () => invoke<Recap | null>('take_recap'),
+  montage: (cuts: Cut[], vertical: 'blur' | 'crop' | null) => invoke<string>('montage', { cuts, vertical }),
   startBenchmark: () => invoke('start_benchmark'),
   lastBenchmark: () => invoke<Benchmark | null>('last_benchmark'),
   checkUpdate: () => invoke<string | null>('check_update'),

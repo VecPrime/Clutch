@@ -54,3 +54,13 @@ pub fn mic_meter(_device: String, _stop: Arc<std::sync::atomic::AtomicBool>, lev
 pub fn free_space_gb(_folder: &std::path::Path) -> Option<u64> {
     None
 }
+pub fn watch_pad(_combo: impl Fn() -> clipcore::settings::Pad + Send + 'static, _pressed: impl Fn() + Send + 'static) {}
+pub fn graphics_signature() -> String {
+    String::new()
+}
+pub fn running(_exe: &str) -> bool {
+    false
+}
+pub fn steam_folder() -> Option<std::path::PathBuf> {
+    std::env::var_os("CLUTCH_STEAM").map(Into::into)
+}
