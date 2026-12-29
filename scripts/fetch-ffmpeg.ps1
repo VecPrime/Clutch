@@ -26,7 +26,9 @@ try {
     # PresentMon (MIT, github.com/GameTechDev/PresentMon) measures frame times for the benchmark.
     $pm = Join-Path $bin 'presentmon-x86_64-pc-windows-msvc.exe'
     Invoke-WebRequest 'https://github.com/GameTechDev/PresentMon/releases/download/v2.4.1/PresentMon-2.4.1-x64.exe' -OutFile $pm
-    if ((Get-FileHash $pm -Algorithm SHA256).Hash -ne 'd74183e7ae630f72cd3690be0373ecbfdc6cbb86578148aab8fa2a7166068f34') { throw 'PresentMon download does not match' }
+    # .NET directly: Get-FileHash goes missing when PowerShell 5 is started from PowerShell 7.
+    $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($pm))) -replace '-'
+    if ($hash -ne 'd74183e7ae630f72cd3690be0373ecbfdc6cbb86578148aab8fa2a7166068f34') { throw 'PresentMon download does not match' }
     Write-Host "Sidecars installed in $bin"
 } finally {
     Remove-Item $tmp -Recurse -Force
