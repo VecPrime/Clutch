@@ -14,6 +14,11 @@ pub fn problems() -> Vec<String> {
     PROBLEMS.lock().unwrap().clone()
 }
 
+/// Lets go of every key, so a box in Settings can hear the one being chosen.
+pub fn suspend(app: &AppHandle) {
+    let _ = app.global_shortcut().unregister_all();
+}
+
 /// Replaces all bindings, and reports those another program already owns.
 pub fn register(app: &AppHandle, settings: &Settings) -> Vec<String> {
     let shortcuts = app.global_shortcut();

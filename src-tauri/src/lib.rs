@@ -91,7 +91,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .invoke_handler(tauri::generate_handler![
-            commands::boot, commands::ready, commands::save_settings, commands::set_autostart, commands::action,
+            commands::boot, commands::ready, commands::save_settings, commands::set_autostart, commands::listen_hotkeys, commands::action,
             commands::microphones, commands::running_apps, commands::list_clips, commands::card_picture,
             commands::open_clip, commands::set_starred, commands::delete_clip, commands::reveal,
             commands::export_clip, commands::rename_clip, commands::copy_clip, commands::filmstrip, commands::mic_meter,
@@ -120,6 +120,10 @@ pub fn run() {
             }
             if matches!(event, WindowEvent::Destroyed) {
                 commands::stop_meter();
+                // The window may have closed while a hotkey box was listening.
+                let app = window.app_handle();
+                let saved = app.state::<Arc<Daemon>>().settings.lock().unwrap().clone();
+                hotkeys::register(app, &saved);
             }
         })
         .build(tauri::generate_context!())

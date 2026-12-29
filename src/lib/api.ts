@@ -8,6 +8,7 @@ export const api = {
   boot: () => invoke<Boot>('boot'),
   ready: () => invoke('ready'),
   saveSettings: (settings: Settings) => invoke<string[]>('save_settings', { settings }),
+  listenHotkeys: (on: boolean) => invoke('listen_hotkeys', { on }),
   setAutostart: (on: boolean) => invoke('set_autostart', { on }),
   action: (name: 'short' | 'long' | 'record' | 'marker' | 'pause') => invoke('action', { name }),
   microphones: () => invoke<string[]>('microphones'),

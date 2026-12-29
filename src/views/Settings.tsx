@@ -7,24 +7,49 @@ import VideoFields from '../components/VideoFields'
 import BenchmarkCard from '../components/BenchmarkCard'
 import PageHead from '../components/PageHead'
 
+const NAMES: Record<keyof Hotkeys, string> = { short: 'Save short replay', long: 'Save long replay', record: 'Start or stop recording', marker: 'Drop a marker' }
 const LENGTHS = [15, 30, 60, 90, 120, 300]
 const label = (s: number) => (s < 120 ? `${s}s` : `${s / 60}m`)
 
+/** Keys that do not type anything, so they are safe to take over on their own. */
+const ALONE = /^(F\d+|Insert|Home|End|PageUp|PageDown|Pause|ScrollLock|Numpad\w+)$/
+/** Every key Windows lets a program claim, by its browser name. */
+const USABLE = /^([A-Z0-9]|F\d+|Numpad(\d|Add|Subtract|Multiply|Divide|Decimal|Enter)|Arrow(Up|Down|Left|Right)|Insert|Home|End|PageUp|PageDown|Pause|ScrollLock|Space|Enter|Minus|Equal|Comma|Period|Slash|Semicolon|Quote|Backquote|Backslash|Bracket(Left|Right))$/
+
 /** Turns a key press into "Alt+F9". */
 function HotkeyBox({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const [listening, setListening] = useState(false)
+  const [held, setHeld] = useState('')
+  const [problem, setProblem] = useState('')
+  const stop = () => {
+    setListening(false)
+    setHeld('')
+    void api.listenHotkeys(true).catch(() => {})
+  }
   return (
-    <input className="field !w-44 cursor-pointer text-center" readOnly value={value} placeholder="Off" title="Click, then press the keys. Backspace clears."
-      onKeyDown={(e) => {
-        if (e.key === 'Tab') return
-        e.preventDefault()
-        if (e.key === 'Backspace' || e.key === 'Delete') return onChange('')
-        if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) return
-        const key = e.code.replace(/^Key|^Digit/, '')
-        const mods = [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift'].filter(Boolean)
-        // A bare letter as a global hotkey would swallow it everywhere.
-        if (!mods.length && !/^F\d+$/.test(key)) return
-        onChange([...mods, key].join('+'))
-      }} />
+    <span className="flex flex-col items-end gap-1">
+      <input className={`field !w-44 cursor-pointer text-center ${listening ? '!border-sky-400' : ''}`} readOnly
+        value={listening ? held || 'Press keys…' : value} placeholder="Off" title="Click, then press the keys. Backspace turns it off, Esc cancels."
+        onFocus={() => { setListening(true); setProblem(''); void api.listenHotkeys(false).catch(() => {}) }}
+        onBlur={stop}
+        onKeyUp={() => setHeld('')}
+        onKeyDown={(e) => {
+          if (e.key === 'Tab') return
+          e.preventDefault()
+          const box = e.currentTarget
+          if (e.key === 'Escape') return box.blur()
+          if (e.key === 'Backspace' || e.key === 'Delete') { onChange(''); return box.blur() }
+          const mods = [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift'].filter(Boolean)
+          if (['Control', 'Shift', 'Alt', 'AltGraph', 'Meta'].includes(e.key)) return setHeld(mods.length ? `${mods.join('+')}+…` : '')
+          const key = e.code.replace(/^Key|^Digit/, '')
+          if (!USABLE.test(key)) return setProblem('That key can’t be a hotkey.')
+          // A bare letter as a global hotkey would swallow it everywhere.
+          if (!mods.length && !ALONE.test(key)) return setProblem('Add Ctrl, Alt or Shift.')
+          onChange([...mods, key].join('+'))
+          box.blur()
+        }} />
+      {listening && problem && <span className="text-[12px] text-amber-300" role="alert">{problem}</span>}
+    </span>
   )
 }
 
@@ -178,7 +203,18 @@ export default function Settings() {
   const found = (['nvenc', 'amf', 'qsv'] as const).filter((e) => caps?.[e])
   const names: Record<Encoder, string> = { auto: 'Auto', nvenc: 'NVENC', amf: 'AMF', qsv: 'QSV', x264: 'CPU' }
   const ramMb = Math.round(((s.bufferSecs + s.video.keyframeSecs + 1) * (s.video.rateMode === 'cqp' ? Math.max(50, s.video.mbps) : s.video.mbps) * 1.3) / 8 + s.bufferSecs * 0.55)
-  const hotkey = (key: keyof Hotkeys, name: string) => <Field label={name}><HotkeyBox value={s.hotkeys[key]} onChange={(v) => update({ hotkeys: { ...s.hotkeys, [key]: v } })} /></Field>
+  // One combination does one thing: choosing a used one takes it from the other action.
+  const bind = (key: keyof Hotkeys, v: string) => {
+    const hotkeys = { ...s.hotkeys }
+    for (const other of Object.keys(hotkeys) as (keyof Hotkeys)[]) {
+      if (v && other !== key && hotkeys[other] === v) {
+        hotkeys[other] = ''
+        toast(`${v} was taken off “${NAMES[other]}”`)
+      }
+    }
+    void update({ hotkeys: { ...hotkeys, [key]: v } })
+  }
+  const hotkey = (key: keyof Hotkeys) => <Field label={NAMES[key]}><HotkeyBox value={s.hotkeys[key]} onChange={(v) => bind(key, v)} /></Field>
 
   return (
     <div className="h-full space-y-3 overflow-y-auto pr-1">
@@ -198,10 +234,10 @@ export default function Settings() {
           </Field>
           <Field label="Short replay saves"><NumberInput value={s.shortSecs} min={5} max={s.bufferSecs} suffix="seconds" onChange={(shortSecs) => update({ shortSecs })} /></Field>
           <Field label="Long replay saves"><NumberInput value={s.longSecs} min={5} max={s.bufferSecs} suffix="seconds" onChange={(longSecs) => update({ longSecs })} /></Field>
-          {hotkey('short', 'Save short replay')}
-          {hotkey('long', 'Save long replay')}
-          {hotkey('record', 'Start or stop recording')}
-          {hotkey('marker', 'Drop a marker')}
+          {hotkey('short')}
+          {hotkey('long')}
+          {hotkey('record')}
+          {hotkey('marker')}
           {boot.hotkeyProblems.length > 0 && <p className="text-[12px] text-amber-300">Already used by another program: {boot.hotkeyProblems.join(', ')}. The NVIDIA overlay often owns Alt+F9 and Alt+F10.</p>}
           <Toggle label="Sounds" hint="A chime when a clip saves, and a low tone when something fails." on={s.chime} onChange={(chime) => update({ chime })} />
           <Toggle label="In-game notices" hint="Small corner popups for saves and problems. Exclusive fullscreen games can hide them." on={s.popup} onChange={(popup) => update({ popup })} />

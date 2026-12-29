@@ -90,6 +90,17 @@ pub fn save_settings(app: AppHandle, daemon: App, settings: Settings) -> Result<
     Ok(crate::hotkeys::register(&app, &saved))
 }
 
+/// Off while a new hotkey is being typed, then back on with whatever is saved.
+#[tauri::command]
+pub fn listen_hotkeys(app: AppHandle, daemon: App, on: bool) {
+    if on {
+        let saved = daemon.settings.lock().unwrap().clone();
+        crate::hotkeys::register(&app, &saved);
+    } else {
+        crate::hotkeys::suspend(&app);
+    }
+}
+
 #[tauri::command]
 pub fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
     use tauri_plugin_autostart::ManagerExt;

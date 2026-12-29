@@ -72,6 +72,8 @@ export const useStore = create<State>((set, get) => ({
     saving = saving.then(async () => {
       try {
         const failed = await api.saveSettings(settings)
+        const boot = get().boot
+        if (boot) set({ boot: { ...boot, hotkeyProblems: failed } })
         if (patch.hotkeys && failed.length) get().toast(`Another program already uses ${failed.join(', ')}`)
         if (patch.folder) await get().refreshClips()
       } catch (e) {
